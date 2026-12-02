@@ -1,0 +1,31 @@
+name: CI
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  line:
+    name: Line ${{ matrix.line }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        line: ["26.7.28", "26.11.9"]
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - name: Apply patches and run tests
+        run: scripts/test.sh "${{ matrix.line }}"
+      - name: Build linux/amd64
+        run: SKIP_PREPARE=1 scripts/build.sh "${{ matrix.line }}" amd64
+      - name: Check version marker
+        run: |
+          out="$(dist/${{ matrix.line }}/xray-${{ matrix.line }}-L-linux-amd64 version | head -1)"
+          echo "$out"
+          case "$out" in "Xray ${{ matrix.line }}-L ("*) ;; *) echo "unexpected version line" >&2; exit 1 ;; esac

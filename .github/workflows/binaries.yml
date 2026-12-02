@@ -1,0 +1,38 @@
+name: Rebuild release binaries
+
+# Ручная пересборка, если загрузка бинарников в release.yml сорвалась
+# (релиз уже создан, а файлов в нём нет). Вход — тег вида xray-26.7.28-v1.0.0.
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Тег релиза, например xray-26.7.28-v1.0.0"
+        required: true
+
+permissions:
+  contents: write
+
+jobs:
+  binaries:
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    steps:
+      - name: Parse tag
+        id: meta
+        env:
+          TAG: ${{ inputs.tag }}
+        run: |
+          [[ "$TAG" =~ ^xray-([0-9]+\.[0-9]+\.[0-9]+)-v([0-9]+\.[0-9]+\.[0-9]+)$ ]] || { echo "bad tag: $TAG" >&2; exit 1; }
+          echo "line=${BASH_REMATCH[1]}" >> "$GITHUB_OUTPUT"
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          ref: ${{ inputs.tag }}
+      - name: Test
+        run: scripts/test.sh "${{ steps.meta.outputs.line }}"
+      - name: Build linux/amd64 + linux/arm64
+        run: SKIP_PREPARE=1 scripts/build.sh "${{ steps.meta.outputs.line }}" amd64 arm64
+      - name: Upload to GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ inputs.tag }}
+        run: gh release upload "$TAG" dist/${{ steps.meta.outputs.line }}/* --clobber

@@ -1,0 +1,273 @@
+diff --git a/fallback_leak_helper_test.go b/fallback_leak_helper_test.go
+new file mode 100644
+index 0000000..8f0c2a7
+--- /dev/null
++++ b/fallback_leak_helper_test.go
+@@ -0,0 +1,13 @@
++package reality
++
++import (
++	"testing"
++	"time"
++)
++
++// [FEAUCHE] Test-only override of the fallback half-close timeout.
++func setFallbackHalfCloseTimeout(t *testing.T, d time.Duration) {
++	t.Helper()
++	old := fallbackHalfCloseTimeout.Swap(int64(d))
++	t.Cleanup(func() { fallbackHalfCloseTimeout.Store(old) })
++}
+diff --git a/fallback_leak_test.go b/fallback_leak_test.go
+new file mode 100644
+index 0000000..2b96d76
+--- /dev/null
++++ b/fallback_leak_test.go
+@@ -0,0 +1,187 @@
++package reality
++
++// [FEAUCHE] Regression tests for the fallback-forwarding goroutine/socket leak
++// (XTLS/Xray-core#6684, #6690): a non-REALITY peer is forwarded to Dest, Dest
++// closes, Server() half-closes the peer (FIN) and then waits for the peer's FIN
++// forever. Each such peer pins two goroutines, the client socket (FIN-WAIT-2)
++// and the Dest socket until the process is OOM-killed.
++
++import (
++	"context"
++	"crypto/ecdh"
++	"crypto/rand"
++	"io"
++	"net"
++	"testing"
++	"time"
++)
++
++type fakeDest struct {
++	ln  net.Listener
++	rst bool // close with RST instead of FIN
++}
++
++func startFakeDest(t *testing.T, rst bool) *fakeDest {
++	t.Helper()
++	ln, err := net.Listen("tcp", "127.0.0.1:0")
++	if err != nil {
++		t.Fatal(err)
++	}
++	d := &fakeDest{ln: ln, rst: rst}
++	go func() {
++		for {
++			c, err := ln.Accept()
++			if err != nil {
++				return
++			}
++			go func(c net.Conn) {
++				buf := make([]byte, 4096)
++				c.SetReadDeadline(time.Now().Add(2 * time.Second))
++				c.Read(buf)
++				c.Write([]byte("HTTP/1.1 400 Bad Request\r\nConnection: close\r\nContent-Length: 0\r\n\r\n"))
++				if d.rst {
++					// Let Server() read the response first, so the RST surfaces as an
++					// io.Copy error in the forwarding path (the patched branch) rather
++					// than as an error on the very first target.Read.
++					time.Sleep(200 * time.Millisecond)
++					c.(*net.TCPConn).SetLinger(0)
++				}
++				c.Close()
++			}(c)
++		}
++	}()
++	t.Cleanup(func() { ln.Close() })
++	return d
++}
++
++func testX25519Key() *ecdh.PrivateKey {
++	k, err := ecdh.X25519().GenerateKey(rand.Reader)
++	if err != nil {
++		panic(err)
++	}
++	return k
++}
++
++func testServerConfig(dest string) *Config {
++	var d net.Dialer
++	return &Config{
++		DialContext: d.DialContext,
++		Type:        "tcp",
++		Dest:        dest,
++		ServerNames: map[string]bool{"example.com": true},
++		PrivateKey:  testX25519Key(),
++		ShortIds:    map[[8]byte]bool{{}: true},
++	}
++}
++
++// runFallback accepts one connection, runs Server() on it and reports when it
++// returns. The client sends a plain HTTP request (not a TLS ClientHello), so
++// it is forwarded to Dest, reads the response up to Dest's FIN/RST and then
++// keeps its socket open without ever sending FIN, like a silent prober.
++func runFallback(t *testing.T, cfg *Config) (serverDone <-chan error, clientGotEOF <-chan struct{}) {
++	t.Helper()
++	ln, err := net.Listen("tcp", "127.0.0.1:0")
++	if err != nil {
++		t.Fatal(err)
++	}
++	t.Cleanup(func() { ln.Close() })
++
++	done := make(chan error, 1)
++	go func() {
++		c, err := ln.Accept()
++		if err != nil {
++			done <- err
++			return
++		}
++		_, err = Server(context.Background(), c, cfg)
++		done <- err
++	}()
++
++	client, err := net.Dial("tcp", ln.Addr().String())
++	if err != nil {
++		t.Fatal(err)
++	}
++	t.Cleanup(func() { client.Close() })
++	if _, err := client.Write([]byte("GET / HTTP/1.1\r\nHost: example.com\r\n\r\n")); err != nil {
++		t.Fatal(err)
++	}
++	eof := make(chan struct{})
++	go func() {
++		io.Copy(io.Discard, client) // returns on the server's FIN (or RST)
++		close(eof)
++		// Intentionally neither close nor write: the socket stays open.
++	}()
++	return done, eof
++}
++
++func waitServer(t *testing.T, done <-chan error, eof <-chan struct{}, within time.Duration) {
++	t.Helper()
++	select {
++	case <-eof:
++	case <-time.After(5 * time.Second):
++		t.Fatal("client never received the forwarded response end")
++	}
++	select {
++	case err := <-done:
++		if err == nil {
++			t.Fatal("Server() unexpectedly accepted a non-REALITY connection")
++		}
++	case <-time.After(within):
++		t.Fatalf("Server() still blocked %v after Dest closed: fallback connection leaked", within)
++	}
++}
++
++// Dest closes normally (FIN), the peer stays silent and open.
++func TestFallbackDestFINSilentPeerDoesNotLeak(t *testing.T) {
++	setFallbackHalfCloseTimeout(t, 300*time.Millisecond)
++	d := startFakeDest(t, false)
++	done, eof := runFallback(t, testServerConfig(d.ln.Addr().String()))
++	waitServer(t, done, eof, 3*time.Second)
++}
++
++// Dest resets the connection (RST); must not depend on the half-close timeout.
++func TestFallbackDestRSTSilentPeerDoesNotLeak(t *testing.T) {
++	setFallbackHalfCloseTimeout(t, time.Hour)
++	d := startFakeDest(t, true)
++	done, eof := runFallback(t, testServerConfig(d.ln.Addr().String()))
++	waitServer(t, done, eof, 3*time.Second)
++}
++
++// A well-behaved peer that answers our FIN with its own FIN must still be
++// released immediately, without waiting for the timeout.
++func TestFallbackDestFINPeerClosesIsImmediate(t *testing.T) {
++	setFallbackHalfCloseTimeout(t, time.Hour)
++	d := startFakeDest(t, false)
++	ln, err := net.Listen("tcp", "127.0.0.1:0")
++	if err != nil {
++		t.Fatal(err)
++	}
++	defer ln.Close()
++	done := make(chan error, 1)
++	cfg := testServerConfig(d.ln.Addr().String())
++	go func() {
++		c, err := ln.Accept()
++		if err != nil {
++			done <- err
++			return
++		}
++		_, err = Server(context.Background(), c, cfg)
++		done <- err
++	}()
++	client, err := net.Dial("tcp", ln.Addr().String())
++	if err != nil {
++		t.Fatal(err)
++	}
++	defer client.Close()
++	client.Write([]byte("GET / HTTP/1.1\r\nHost: example.com\r\n\r\n"))
++	resp, _ := io.ReadAll(client)
++	if len(resp) == 0 {
++		t.Fatal("client got no forwarded response from Dest")
++	}
++	client.(*net.TCPConn).CloseWrite()
++	select {
++	case <-done:
++	case <-time.After(3 * time.Second):
++		t.Fatal("Server() did not return after the peer closed")
++	}
++}
+diff --git a/tls.go b/tls.go
+index 51decd7..e8faa01 100644
+--- a/tls.go
++++ b/tls.go
+@@ -50,6 +50,7 @@ import (
+ 	"runtime"
+ 	"strings"
+ 	"sync"
++	"sync/atomic"
+ 	"time"
+ 
+ 	"github.com/juju/ratelimit"
+@@ -137,6 +138,26 @@ func NewRatelimitedConn(conn net.Conn, limit *LimitFallback) net.Conn {
+ 	}
+ }
+ 
++// [FEAUCHE] fallbackHalfCloseTimeout bounds how long a fallback (non-REALITY)
++// peer may keep its side open after Dest has closed and we have sent it FIN.
++// Without it Server() blocks in io.Copy(target, underlying) forever for peers
++// that never send FIN/RST (silent probers, black-holed paths), pinning two
++// goroutines plus the client (FIN-WAIT-2) and Dest sockets per peer until the
++// process is OOM-killed (XTLS/Xray-core#6684, #6690). 60s mirrors Linux's
++// default tcp_fin_timeout for orphaned sockets, so to the peer it looks like an
++// ordinary server that has fully closed: Close() on a FIN-WAIT-2 socket with no
++// unread data sends nothing.
++var fallbackHalfCloseTimeout atomic.Int64
++
++func init() { fallbackHalfCloseTimeout.Store(int64(60 * time.Second)) }
++
++// [FEAUCHE] halfCloseUnderlying sends FIN to the fallback peer and arms a read
++// deadline so the opposite io.Copy (reading from the peer) cannot block forever.
++func halfCloseUnderlying(underlying CloseWriteConn) {
++	underlying.CloseWrite()
++	underlying.SetReadDeadline(time.Now().Add(time.Duration(fallbackHalfCloseTimeout.Load())))
++}
++
+ var (
+ 	size  = 17 * 1024
+ 	empty = make([]byte, size)
+@@ -454,11 +475,18 @@ func Server(ctx context.Context, conn net.Conn, config *Config) (*Conn, error) {
+ 				}()
+ 			}
+ 			conn.Write(s2cSaved)
+-			io.Copy(underlying, NewRatelimitedConn(target, &config.LimitFallbackDownload))
++			_, err := io.Copy(underlying, NewRatelimitedConn(target, &config.LimitFallbackDownload))
+ 			// Here is bidirectional direct forwarding:
+ 			// client ---underlying--- server ---target--- dest
+-			// Call `underlying.CloseWrite()` once `io.Copy()` returned
+-			underlying.CloseWrite()
++			// Call `underlying.CloseWrite()` or `underlying.Close()` once `io.Copy()` returned
++			// [FEAUCHE] On error close the peer fully, as upstream's "Try pass RST"
++			// (XTLS/REALITY@8530a57, tested in XTLS/Xray-core#6684); on clean EOF send
++			// FIN and bound the wait for the peer's FIN (see fallbackHalfCloseTimeout).
++			if err == nil {
++				halfCloseUnderlying(underlying)
++			} else {
++				underlying.Close()
++			}
+ 		}
+ 		waitGroup.Done()
+ 	}()

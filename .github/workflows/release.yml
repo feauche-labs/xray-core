@@ -1,0 +1,56 @@
+name: Release
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+  issues: write
+  pull-requests: write
+
+concurrency:
+  group: release-main
+  cancel-in-progress: false
+
+jobs:
+  release:
+    name: Release Please
+    runs-on: ubuntu-latest
+    outputs:
+      paths_released: ${{ steps.release.outputs.paths_released }}
+    steps:
+      - id: release
+        uses: googleapis/release-please-action@5c625bfb5d1ff62eadeeb3772007f7f66fdcf071 # v4
+        with:
+          config-file: release-please-config.json
+          manifest-file: .release-please-manifest.json
+
+  binaries:
+    name: Binaries ${{ matrix.path }}
+    needs: release
+    if: ${{ needs.release.outputs.paths_released != '[]' && needs.release.outputs.paths_released != '' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    strategy:
+      fail-fast: false
+      matrix:
+        path: ${{ fromJSON(needs.release.outputs.paths_released) }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - name: Resolve line and tag
+        id: meta
+        run: |
+          line="$(basename "${{ matrix.path }}")"
+          version="$(cat "${{ matrix.path }}/version.txt")"
+          echo "line=$line" >> "$GITHUB_OUTPUT"
+          echo "tag=xray-$line-v$version" >> "$GITHUB_OUTPUT"
+      - name: Test
+        run: scripts/test.sh "${{ steps.meta.outputs.line }}"
+      - name: Build linux/amd64 + linux/arm64
+        run: SKIP_PREPARE=1 scripts/build.sh "${{ steps.meta.outputs.line }}" amd64 arm64
+      - name: Upload to GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: gh release upload "${{ steps.meta.outputs.tag }}" dist/${{ steps.meta.outputs.line }}/* --clobber
