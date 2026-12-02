@@ -1,0 +1,6 @@
+{"log":{"loglevel":"warning"},
+ "inbounds":[{"listen":"0.0.0.0","port":1080,"protocol":"socks","settings":{"udp":false}}],
+ "outbounds":[{"tag":"out","protocol":"vless",
+ "settings":{"vnext":[{"address":"bridge","port":443,"users":[{"id":"1fb629d0-1c06-428a-819d-3a581475dd41","flow":"xtls-rprx-vision","encryption":"none"}]}]},
+ "streamSettings":{"network":"raw","security":"reality",
+  "realitySettings":{"serverName":"dest.local","fingerprint":"chrome","publicKey":"O9yxH38I1ve0TwP4FGkHgCGJhaP0iwW2XD2ytpVM2W8","shortId":""}}}]}

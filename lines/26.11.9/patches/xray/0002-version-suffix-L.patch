@@ -1,0 +1,70 @@
+diff --git a/core/core.go b/core/core.go
+index 805cc8c..6507b78 100644
+--- a/core/core.go
++++ b/core/core.go
+@@ -63,10 +63,23 @@ func Version() string {
+ 	return fmt.Sprintf("%v.%v.%v", Version_x, Version_y, Version_z)
+ }
+ 
++// [FEAUCHE] VersionSuffix marks our fork in human-facing output only
++// (`xray version`, the "started" log line). Remnawave Node shows the first line
++// of `rw-core version` through semver.coerce(..., {includePrerelease: true}),
++// so the panel displays e.g. "26.7.28-L". Version() and Version_x/y/z stay
++// numeric on purpose: they go on the wire (REALITY ClientVer, XHTTP x_version)
++// and into config "version" checks, which must match upstream exactly.
++const VersionSuffix = "-L"
++
++// [FEAUCHE] DisplayVersion returns Version() plus the fork marker, i.e. "x.y.z-L".
++func DisplayVersion() string {
++	return Version() + VersionSuffix
++}
++
+ // VersionStatement returns a list of strings representing the full version info.
+ func VersionStatement() []string {
+ 	return []string{
+-		serial.Concat("Xray ", Version(), " (", codename, ") ", build, " (", runtime.Version(), " ", runtime.GOOS, "/", runtime.GOARCH, ")"),
++		serial.Concat("Xray ", DisplayVersion(), " (", codename, ") ", build, " (", runtime.Version(), " ", runtime.GOOS, "/", runtime.GOARCH, ")"),
+ 		intro,
+ 	}
+ }
+diff --git a/core/xray.go b/core/xray.go
+index 794ce8f..648e220 100644
+--- a/core/xray.go
++++ b/core/xray.go
+@@ -397,7 +397,7 @@ func (s *Instance) Start() error {
+ 		}
+ 	}
+ 
+-	errors.LogWarning(s.ctx, "Xray ", Version(), " started")
++	errors.LogWarning(s.ctx, "Xray ", DisplayVersion(), " started") // [FEAUCHE]
+ 
+ 	return nil
+ }
+diff --git a/core/version_feauche_test.go b/core/version_feauche_test.go
+new file mode 100644
+index 0000000..530d506
+--- /dev/null
++++ b/core/version_feauche_test.go
+@@ -0,0 +1,22 @@
++package core
++
++import (
++	"regexp"
++	"strings"
++	"testing"
++)
++
++// [FEAUCHE] The fork marker is display-only: the numeric version must stay
++// byte-identical to upstream (it goes on the wire), while `xray version`
++// prints "Xray x.y.z-L ..." for Remnawave and humans.
++func TestFeaucheVersionSuffixIsDisplayOnly(t *testing.T) {
++	if ok, _ := regexp.MatchString(`^\d+\.\d+\.\d+$`, Version()); !ok {
++		t.Fatalf("Version() must stay numeric x.y.z, got %q", Version())
++	}
++	if got, want := DisplayVersion(), Version()+"-L"; got != want {
++		t.Fatalf("DisplayVersion() = %q, want %q", got, want)
++	}
++	if first := VersionStatement()[0]; !strings.HasPrefix(first, "Xray "+Version()+"-L (") {
++		t.Fatalf("version statement first line = %q", first)
++	}
++}

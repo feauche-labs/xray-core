@@ -1,0 +1,4 @@
+.work/
+dist/
+.DS_Store
+e2e/dest/*.pem

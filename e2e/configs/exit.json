@@ -1,0 +1,58 @@
+{
+ "log": {
+  "loglevel": "warning"
+ },
+ "metrics": {
+  "tag": "metrics",
+  "listen": "0.0.0.0:11111"
+ },
+ "inbounds": [
+  {
+   "tag": "in",
+   "listen": "0.0.0.0",
+   "port": 443,
+   "protocol": "vless",
+   "settings": {
+    "clients": [
+     {
+      "id": "1fb629d0-1c06-428a-819d-3a581475dd41",
+      "flow": "xtls-rprx-vision"
+     }
+    ],
+    "decryption": "none"
+   },
+   "streamSettings": {
+    "network": "raw",
+    "security": "reality",
+    "realitySettings": {
+     "dest": "dest:443",
+     "serverNames": [
+      "dest.local"
+     ],
+     "privateKey": "WOWk6Vt9WvUi7CEjMuOUt2A_8dvY2Z3b6S54R3qzvnM",
+     "shortIds": [
+      ""
+     ]
+    }
+   }
+  }
+ ],
+ "outbounds": [
+  {
+   "tag": "direct",
+   "protocol": "freedom",
+   "settings": {
+    "finalRules": [
+     {
+      "action": "allow",
+      "ip": [
+       "10.0.0.0/8",
+       "172.16.0.0/12",
+       "192.168.0.0/16"
+      ]
+     }
+    ]
+   }
+  }
+ ]
+}
