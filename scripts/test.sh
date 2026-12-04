@@ -21,9 +21,10 @@ docker run --rm \
     (cd third_party/reality && CGO_ENABLED=1 go test -count=1 -race -run TestFallback -v . | grep -E "^(--- |ok|FAIL|PASS)")
     echo ">> REALITY package"
     (cd third_party/reality && go test -count=1 ./...)
-    echo ">> core + transport/internet"
-    go test -count=1 ./core/ ./transport/internet/
+    echo ">> core + transport/internet + hysteria"
+    # hysteria без -race: в upstream есть гонка OCSP-таймера в transport/internet/tls (не наша).
+    go test -count=1 ./core/ ./transport/internet/ ./transport/internet/hysteria/...
     echo ">> go vet (patched packages)"
-    go vet ./core/ ./transport/internet/
+    go vet ./core/ ./transport/internet/ ./transport/internet/hysteria/
   '
 echo ">> tests passed for line $LINE"

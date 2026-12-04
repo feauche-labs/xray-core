@@ -1,0 +1,351 @@
+diff --git a/transport/internet/hysteria/hub.go b/transport/internet/hysteria/hub.go
+index 441db87..c405fe8 100644
+--- a/transport/internet/hysteria/hub.go
++++ b/transport/internet/hysteria/hub.go
+@@ -2,7 +2,6 @@ package hysteria
+ 
+ import (
+ 	"context"
+-	"crypto/rand"
+ 	gotls "crypto/tls"
+ 	"net/http"
+ 	"net/http/httputil"
+@@ -330,8 +329,8 @@ func Listen(ctx context.Context, address net.Address, port net.Port, streamSetti
+ 
+ 	var k *quic.StatelessResetKey
+ 	if !quicParams.DisableStatelessReset {
+-		k = &quic.StatelessResetKey{}
+-		common.Must2(rand.Read((*k)[:]))
++		// [FEAUCHE] Restart-stable key instead of a random one: see statelessResetKey.
++		k = statelessResetKey(tlsConfig, net.JoinHostPort(address.String(), port.String()))
+ 	}
+ 
+ 	tr := &quic.Transport{Conn: pktConn, DisableGSO: quicParams.DisableGSO, StatelessResetKey: k}
+diff --git a/transport/internet/hysteria/stateless_reset_feauche.go b/transport/internet/hysteria/stateless_reset_feauche.go
+new file mode 100644
+index 0000000..59d7408
+--- /dev/null
++++ b/transport/internet/hysteria/stateless_reset_feauche.go
+@@ -0,0 +1,64 @@
++package hysteria
++
++import (
++	"context"
++	"crypto/hkdf"
++	"crypto/rand"
++	"crypto/sha256"
++	"encoding/binary"
++
++	"github.com/apernet/quic-go"
++	"github.com/xtls/xray-core/common"
++	"github.com/xtls/xray-core/common/errors"
++	"github.com/xtls/xray-core/common/platform/filesystem"
++	"github.com/xtls/xray-core/transport/internet/tls"
++)
++
++// [FEAUCHE] statelessResetKey returns the QUIC stateless reset key for a
++// Hysteria listener.
++//
++// With a key, a server that no longer knows a connection (idle timeout passed
++// while the phone slept, or Xray restarted) answers its packets with a
++// stateless reset, and the client reconnects at once instead of hanging until
++// its own idle timeout (XTLS/Xray-core#6408, apernet/hysteria#1365).
++//
++// Upstream (26.11.9+) uses a random key per process, so after every restart -
++// Remnawave restarts Xray on each profile save - clients that missed the
++// server's CONNECTION_CLOSE still hang. quic-go recommends a key that persists
++// across restarts; we derive it with HKDF from the listener's TLS private
++// key(s) and listen address. Reset tokens are HMACs under this key, so neither
++// the tokens nor the key reveal the private key. Without a private key we fall
++// back to a random key, as upstream does.
++//
++// Trade-off: nodes sharing one certificate (e.g. a wildcard) and the same
++// listen address share the key, so an on-path attacker who sees a connection
++// ID could make another node reset that connection. Such an attacker can drop
++// the traffic anyway; off-path attackers never see connection IDs.
++func statelessResetKey(tlsConfig *tls.Config, listenAddr string) *quic.StatelessResetKey {
++	var secret []byte
++	for _, c := range tlsConfig.GetCertificate() {
++		key := c.GetKey()
++		if len(key) == 0 && c.GetKeyPath() != "" {
++			var err error
++			if key, err = filesystem.ReadCert(c.GetKeyPath()); err != nil {
++				errors.LogWarningInner(context.Background(), err, "hysteria: stateless reset key: cannot read ", c.GetKeyPath(), ", skipping it")
++			}
++		}
++		if len(key) == 0 {
++			continue
++		}
++		secret = binary.BigEndian.AppendUint32(secret, uint32(len(key)))
++		secret = append(secret, key...)
++	}
++
++	k := new(quic.StatelessResetKey)
++	if len(secret) == 0 {
++		common.Must2(rand.Read(k[:]))
++		return k
++	}
++	derived, err := hkdf.Key(sha256.New, secret, nil,
++		"feauche xray hysteria quic stateless reset v1 "+listenAddr, len(k))
++	common.Must(err)
++	copy(k[:], derived)
++	return k
++}
+diff --git a/transport/internet/hysteria/stateless_reset_feauche_helper_test.go b/transport/internet/hysteria/stateless_reset_feauche_helper_test.go
+new file mode 100644
+index 0000000..0c67a2d
+--- /dev/null
++++ b/transport/internet/hysteria/stateless_reset_feauche_helper_test.go
+@@ -0,0 +1,9 @@
++package hysteria
++
++import "github.com/xtls/xray-core/common/protocol/tls/cert"
++
++// [FEAUCHE] testHysteriaCert returns a fresh self-signed certificate.
++func testHysteriaCert() *cert.Certificate {
++	c, _ := cert.MustGenerate(nil, cert.DNSNames("example.com"))
++	return c
++}
+diff --git a/transport/internet/hysteria/stateless_reset_feauche_test.go b/transport/internet/hysteria/stateless_reset_feauche_test.go
+new file mode 100644
+index 0000000..3d18d21
+--- /dev/null
++++ b/transport/internet/hysteria/stateless_reset_feauche_test.go
+@@ -0,0 +1,170 @@
++package hysteria
++
++// [FEAUCHE] Regression tests: a phone that slept through the server forgetting
++// its QUIC connection must be told so (stateless reset) and reconnect at once,
++// instead of waiting for its own idle timeout (~30 s of "VPN on, no traffic").
++// See XTLS/Xray-core#6408 and apernet/hysteria#1365.
++
++import (
++	"bytes"
++	"context"
++	gotls "crypto/tls"
++	"errors"
++	"net"
++	"sync"
++	"sync/atomic"
++	"testing"
++	"time"
++
++	"github.com/apernet/quic-go"
++	xnet "github.com/xtls/xray-core/common/net"
++	"github.com/xtls/xray-core/transport/internet"
++	"github.com/xtls/xray-core/transport/internet/stat"
++	"github.com/xtls/xray-core/transport/internet/tls"
++)
++
++// blackholeProxy relays UDP between one client and the server and can drop
++// everything, like a phone that is asleep or a carrier NAT that forgot it.
++type blackholeProxy struct {
++	front  *net.UDPConn
++	back   *net.UDPConn
++	drop   atomic.Bool
++	client atomic.Pointer[net.UDPAddr]
++	wg     sync.WaitGroup
++}
++
++func newBlackholeProxy(t *testing.T, server *net.UDPAddr) *blackholeProxy {
++	t.Helper()
++	front, err := net.ListenUDP("udp", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
++	if err != nil {
++		t.Fatal(err)
++	}
++	back, err := net.DialUDP("udp", nil, server)
++	if err != nil {
++		t.Fatal(err)
++	}
++	p := &blackholeProxy{front: front, back: back}
++	p.wg.Add(2)
++	go func() {
++		defer p.wg.Done()
++		buf := make([]byte, 65535)
++		for {
++			n, from, err := front.ReadFromUDP(buf)
++			if err != nil {
++				return
++			}
++			p.client.Store(from)
++			if !p.drop.Load() {
++				_, _ = back.Write(buf[:n])
++			}
++		}
++	}()
++	go func() {
++		defer p.wg.Done()
++		buf := make([]byte, 65535)
++		for {
++			n, err := back.Read(buf)
++			if err != nil {
++				if errors.Is(err, net.ErrClosed) {
++					return
++				}
++				time.Sleep(time.Millisecond)
++				continue // e.g. ECONNREFUSED while the server restarts
++			}
++			if c := p.client.Load(); c != nil && !p.drop.Load() {
++				_, _ = front.WriteToUDP(buf[:n], c)
++			}
++		}
++	}()
++	t.Cleanup(func() {
++		_ = front.Close()
++		_ = back.Close()
++		p.wg.Wait()
++	})
++	return p
++}
++
++func freeUDPPort(t *testing.T) int {
++	t.Helper()
++	c, err := net.ListenUDP("udp", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
++	if err != nil {
++		t.Fatal(err)
++	}
++	port := c.LocalAddr().(*net.UDPAddr).Port
++	_ = c.Close()
++	return port
++}
++
++func testHysteriaStreamSettings(tlsCert *tls.Certificate) *internet.MemoryStreamConfig {
++	return &internet.MemoryStreamConfig{
++		ProtocolName:     protocolName,
++		ProtocolSettings: &Config{Auth: "feauche-test"},
++		SecurityType:     "tls",
++		SecuritySettings: &tls.Config{Certificate: []*tls.Certificate{tlsCert}},
++	}
++}
++
++func listenHysteria(t *testing.T, port int, ss *internet.MemoryStreamConfig) internet.Listener {
++	t.Helper()
++	l, err := Listen(context.Background(), xnet.LocalHostIP, xnet.Port(port), ss,
++		func(stat.Connection) {})
++	if err != nil {
++		t.Fatal(err)
++	}
++	return l
++}
++
++// TestHysteriaStatelessResetAfterSilentRestart: the client sleeps (all packets
++// dropped) while the server restarts, so it never sees CONNECTION_CLOSE. When it
++// wakes up and sends on the old connection, the new server process must answer
++// with a stateless reset the client accepts. Upstream 26.7.28 sends no reset at
++// all; upstream 26.11.9 sends one with a fresh random key that the client
++// rejects. Either way the client hangs until its idle timeout.
++func TestHysteriaStatelessResetAfterSilentRestart(t *testing.T) {
++	tlsCert := tls.ParseCertificate(testHysteriaCert())
++	port := freeUDPPort(t)
++	ss := testHysteriaStreamSettings(tlsCert)
++
++	server := listenHysteria(t, port, ss)
++	proxy := newBlackholeProxy(t, &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: port})
++
++	clientUDP, err := net.ListenUDP("udp", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
++	if err != nil {
++		t.Fatal(err)
++	}
++	defer clientUDP.Close()
++	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
++	defer cancel()
++	conn, err := quic.Dial(ctx, clientUDP, proxy.front.LocalAddr(),
++		&gotls.Config{InsecureSkipVerify: true, NextProtos: []string{"h3"}},
++		&quic.Config{MaxIdleTimeout: 30 * time.Second})
++	if err != nil {
++		t.Fatal(err)
++	}
++	defer conn.CloseWithError(0, "")
++
++	// Phone goes to sleep; the server restarts meanwhile (its goodbye is lost).
++	proxy.drop.Store(true)
++	_ = server.Close()
++	server = listenHysteria(t, port, testHysteriaStreamSettings(tlsCert))
++	defer server.Close()
++	time.Sleep(200 * time.Millisecond)
++	proxy.drop.Store(false)
++
++	// Phone wakes up and uses the old connection.
++	s, err := conn.OpenStream()
++	if err != nil {
++		t.Fatalf("open stream on the old connection: %v", err)
++	}
++	_, _ = s.Write(bytes.Repeat([]byte{'x'}, 200))
++
++	select {
++	case <-conn.Context().Done():
++		var reset *quic.StatelessResetError
++		if cause := context.Cause(conn.Context()); !errors.As(cause, &reset) {
++			t.Fatalf("connection closed, but not by a stateless reset: %v", cause)
++		}
++	case <-time.After(5 * time.Second):
++		t.Fatal("client still hangs on a connection the server forgot: no usable stateless reset (would wait for the 30 s idle timeout)")
++	}
++}
+diff --git a/transport/internet/hysteria/stateless_reset_key_feauche_test.go b/transport/internet/hysteria/stateless_reset_key_feauche_test.go
+new file mode 100644
+index 0000000..794c54a
+--- /dev/null
++++ b/transport/internet/hysteria/stateless_reset_key_feauche_test.go
+@@ -0,0 +1,61 @@
++package hysteria
++
++// [FEAUCHE] Unit test for statelessResetKey: stable across restarts, distinct
++// per certificate and listen address, random fallback without a private key.
++
++import (
++	"os"
++	"path/filepath"
++	"testing"
++
++	"github.com/xtls/xray-core/transport/internet/tls"
++)
++
++func TestHysteriaStatelessResetKeyIsStable(t *testing.T) {
++	c1 := tls.ParseCertificate(testHysteriaCert())
++	c2 := tls.ParseCertificate(testHysteriaCert())
++	cfg := func(cs ...*tls.Certificate) *tls.Config { return &tls.Config{Certificate: cs} }
++
++	a := statelessResetKey(cfg(c1), "127.0.0.1:443")
++	if a == nil {
++		t.Fatal("nil key")
++	}
++	if b := statelessResetKey(cfg(c1), "127.0.0.1:443"); *a != *b {
++		t.Fatal("same certificate and address must give the same key across restarts")
++	}
++	if b := statelessResetKey(cfg(c1), "127.0.0.1:8443"); *a == *b {
++		t.Fatal("different listen address must give a different key")
++	}
++	if b := statelessResetKey(cfg(c2), "127.0.0.1:443"); *a == *b {
++		t.Fatal("different certificate key must give a different key")
++	}
++
++	// Key given as a file path (the usual "keyFile" config) must work the same.
++	dir := t.TempDir()
++	keyPath := filepath.Join(dir, "key.pem")
++	if err := os.WriteFile(keyPath, c1.Key, 0o600); err != nil {
++		t.Fatal(err)
++	}
++	fromFile := &tls.Certificate{Certificate: c1.Certificate, KeyPath: keyPath}
++	if b := statelessResetKey(cfg(fromFile), "127.0.0.1:443"); *a != *b {
++		t.Fatal("key from keyFile must equal the inline key")
++	}
++
++	// Several certificates: all keys count, so adding one changes the key.
++	if b := statelessResetKey(cfg(c1, c2), "127.0.0.1:443"); *a == *b {
++		t.Fatal("an extra certificate key must change the derived key")
++	}
++
++	// Unreadable keyFile is skipped (with a warning), not fatal.
++	missing := &tls.Certificate{Certificate: c1.Certificate, KeyPath: filepath.Join(dir, "missing.pem")}
++	if b := statelessResetKey(cfg(c1, missing), "127.0.0.1:443"); *a != *b {
++		t.Fatal("an unreadable keyFile must be skipped")
++	}
++
++	// No private key available: fall back to a random key (upstream behaviour).
++	r1 := statelessResetKey(cfg(), "127.0.0.1:443")
++	r2 := statelessResetKey(cfg(), "127.0.0.1:443")
++	if r1 == nil || r2 == nil || *r1 == *r2 {
++		t.Fatal("without a private key the key must be random and non-nil")
++	}
++}
