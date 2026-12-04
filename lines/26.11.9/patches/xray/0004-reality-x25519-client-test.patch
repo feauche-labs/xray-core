@@ -1,0 +1,211 @@
+diff --git a/transport/internet/reality/mlkem_compat_feauche_test.go b/transport/internet/reality/mlkem_compat_feauche_test.go
+new file mode 100644
+index 0000000..b76df3c
+--- /dev/null
++++ b/transport/internet/reality/mlkem_compat_feauche_test.go
+@@ -0,0 +1,205 @@
++package reality
++
++// [FEAUCHE] Regression test: a REALITY server must accept clients whose
++// ClientHello has an X25519 key share but no X25519MLKEM768 one (older mihomo
++// without `support-x25519mlkem768`, sing-box, older Xray cores and uTLS
++// fingerprints). Upstream REALITY 8cdf7bf (2026-09-08, in Xray 26.9.9+) sends
++// them to the fallback site instead, so such users simply cannot connect.
++
++import (
++	"context"
++	"crypto/ecdh"
++	"crypto/rand"
++	gotls "crypto/tls"
++	"net"
++	"strconv"
++	"testing"
++	"time"
++
++	utls "github.com/refraction-networking/utls"
++	goreality "github.com/xtls/reality"
++	xnet "github.com/xtls/xray-core/common/net"
++	"github.com/xtls/xray-core/common/protocol/tls/cert"
++	"github.com/xtls/xray-core/transport/internet/tls"
++)
++
++// startTLS13Dest is the REALITY "dest": a plain TLS 1.3 site.
++func startTLS13Dest(t *testing.T) string {
++	t.Helper()
++	c, _ := cert.MustGenerate(nil, cert.DNSNames("example.com"))
++	certPEM, keyPEM := c.ToPEM()
++	pair, err := gotls.X509KeyPair(certPEM, keyPEM)
++	if err != nil {
++		t.Fatal(err)
++	}
++	ln, err := gotls.Listen("tcp", "127.0.0.1:0", &gotls.Config{
++		Certificates: []gotls.Certificate{pair},
++		MinVersion:   gotls.VersionTLS13,
++	})
++	if err != nil {
++		t.Fatal(err)
++	}
++	t.Cleanup(func() { _ = ln.Close() })
++	go func() {
++		for {
++			conn, err := ln.Accept()
++			if err != nil {
++				return
++			}
++			go func() {
++				defer conn.Close()
++				_ = conn.(*gotls.Conn).Handshake()
++				_ = conn.SetReadDeadline(time.Now().Add(3 * time.Second))
++				buf := make([]byte, 1024)
++				_, _ = conn.Read(buf)
++			}()
++		}
++	}()
++	return ln.Addr().String()
++}
++
++// keyShareGroups lists the key share groups a uTLS fingerprint sends.
++func keyShareGroups(t *testing.T, id *utls.ClientHelloID) []utls.CurveID {
++	t.Helper()
++	a, b := net.Pipe()
++	defer a.Close()
++	defer b.Close()
++	u := utls.UClient(a, &utls.Config{ServerName: "example.com"}, *id)
++	if err := u.BuildHandshakeState(); err != nil {
++		t.Fatalf("build hello: %v", err)
++	}
++	var groups []utls.CurveID
++	for _, ks := range u.HandshakeState.Hello.KeyShares {
++		groups = append(groups, ks.Group)
++	}
++	return groups
++}
++
++func has(groups []utls.CurveID, g utls.CurveID) bool {
++	for _, x := range groups {
++		if x == g {
++			return true
++		}
++	}
++	return false
++}
++
++// waitRecordDetection does what the TCP hub does on start (tcp/hub.go) and
++// waits for it: Server() holds authenticated connections until it is done.
++func waitRecordDetection(t *testing.T, cfg *goreality.Config) {
++	t.Helper()
++	goreality.DetectPostHandshakeRecordsLens(cfg)
++	deadline := time.Now().Add(20 * time.Second)
++	for sni := range cfg.ServerNames {
++		for alpn := range 3 {
++			key := cfg.Dest + " " + sni + " " + strconv.Itoa(alpn)
++			for {
++				if v, ok := goreality.GlobalPostHandshakeRecordsLens.Load(key); ok {
++					if _, done := v.([]int); done {
++						break
++					}
++				}
++				if time.Now().After(deadline) {
++					t.Fatalf("REALITY record detection for %q did not finish", key)
++				}
++				time.Sleep(50 * time.Millisecond)
++			}
++		}
++	}
++}
++
++// realityHandshake runs one REALITY handshake and reports whether the server
++// authenticated the client (true) or treated it as a probe (false).
++func realityHandshake(t *testing.T, dest, fingerprint string) bool {
++	t.Helper()
++	priv, err := ecdh.X25519().GenerateKey(rand.Reader)
++	if err != nil {
++		t.Fatal(err)
++	}
++	shortId := make([]byte, 8)
++	serverCfg := (&Config{
++		Type:        "tcp",
++		Dest:        dest,
++		ServerNames: []string{"example.com"},
++		PrivateKey:  priv.Bytes(),
++		ShortIds:    [][]byte{shortId},
++	}).GetREALITYConfig()
++	waitRecordDetection(t, serverCfg)
++
++	ln, err := net.Listen("tcp", "127.0.0.1:0")
++	if err != nil {
++		t.Fatal(err)
++	}
++	defer ln.Close()
++	authed := make(chan bool, 1)
++	go func() {
++		conn, err := ln.Accept()
++		if err != nil {
++			authed <- false
++			return
++		}
++		defer conn.Close()
++		sc, err := Server(conn, serverCfg)
++		authed <- err == nil
++		if err == nil {
++			_ = sc.Close()
++		}
++	}()
++
++	raw, err := net.Dial("tcp", ln.Addr().String())
++	if err != nil {
++		t.Fatal(err)
++	}
++	defer raw.Close()
++	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
++	defer cancel()
++	cc, _ := UClient(raw, &Config{
++		Fingerprint: fingerprint,
++		ServerName:  "example.com",
++		PublicKey:   priv.PublicKey().Bytes(),
++		ShortId:     shortId,
++	}, ctx, xnet.TCPDestination(xnet.LocalHostIP, 443))
++	if cc != nil {
++		_ = cc.Close()
++	}
++	_ = raw.Close() // let the server side finish without waiting for more client data
++
++	select {
++	case ok := <-authed:
++		return ok
++	case <-time.After(10 * time.Second):
++		t.Fatal("REALITY server did not finish the handshake")
++		return false
++	}
++}
++
++func TestREALITYAcceptsClientHelloWithoutMLKEM(t *testing.T) {
++	dest := startTLS13Dest(t)
++
++	// Control: a modern fingerprint with X25519MLKEM768 must work on any version.
++	if g := keyShareGroups(t, tls.GetFingerprint("chrome")); !has(g, utls.X25519MLKEM768) {
++		t.Fatalf("expected chrome to send X25519MLKEM768, got %v", g)
++	}
++	if !realityHandshake(t, dest, "chrome") {
++		t.Fatal("chrome (with X25519MLKEM768) was not authenticated")
++	}
++
++	// A TLS 1.3 fingerprint with X25519 but without X25519MLKEM768.
++	var legacy string
++	for _, name := range []string{"edge", "360", "qq", "safari", "ios", "firefox", "hellogolang"} {
++		id := tls.GetFingerprint(name)
++		if id == nil {
++			continue
++		}
++		if g := keyShareGroups(t, id); has(g, utls.X25519) && !has(g, utls.X25519MLKEM768) {
++			legacy = name
++			break
++		}
++	}
++	if legacy == "" {
++		t.Fatal("no uTLS fingerprint without X25519MLKEM768 found; update the candidate list")
++	}
++	if !realityHandshake(t, dest, legacy) {
++		t.Fatalf("client %q (X25519 only, like older mihomo) was sent to the fallback site instead of being authenticated", legacy)
++	}
++}
