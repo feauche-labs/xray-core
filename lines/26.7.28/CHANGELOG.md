@@ -1,5 +1,12 @@
 # Changelog
 
+## [1.0.1](https://github.com/feauche-labs/xray-core/compare/xray-26.7.28-v1.0.0...xray-26.7.28-v1.0.1) (2026-12-04)
+
+
+### Исправлено
+
+* Hysteria2 сразу переподключается после сна телефона и перезапуска Xray ([d869cab](https://github.com/feauche-labs/xray-core/commit/d869cabc20f88b2ced4081f7e3d52dfcc1fbd763))
+
 ## 1.0.0 (2026-12-02)
 
 
